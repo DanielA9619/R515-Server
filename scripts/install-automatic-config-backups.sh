@@ -28,6 +28,43 @@ pass "Existing backup script found."
 pass "/mnt/storage is mounted and backup directory is writable."
 pass "Nightly schedule validates: 03:30 America/Denver."
 
+section "HARDEN LEGACY BACKUP CONTENTS"
+
+# Keep the existing backup workflow, but exclude regenerable/live runtime data
+# that makes archives huge or unstable while services are running.
+python3 - "$BACKUP_SCRIPT" <<'PY'
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1])
+lines = p.read_text().splitlines()
+
+if any('--exclude="srv/docker/jellyfin/cache"' in line for line in lines):
+    raise SystemExit(0)
+
+start = next(i for i, line in enumerate(lines) if "tar -czf" in line and "$ARCHIVE" in line)
+end = next(i for i in range(start, len(lines)) if "etc/samba/smb.conf" in lines[i])
+
+replacement = [
+    'sudo tar -czf "$ARCHIVE" \\',
+    '    --exclude="srv/docker/jellyfin/cache" \\',
+    '    --exclude="srv/docker/monitoring/metrics/prometheus/data" \\',
+    '    --exclude="srv/docker/adguardhome/work/data/querylog.json" \\',
+    '    --exclude="srv/docker/adguardhome/work/data/querylog.json.*" \\',
+    '    --exclude="srv/docker/uptime-kuma/data/run" \\',
+    '    --exclude="srv/docker/qbittorrent/config/qBittorrent/ipc-socket" \\',
+    '    --exclude="srv/docker/qbittorrent/config.backup-outage-*/qBittorrent/ipc-socket" \\',
+    '    --exclude="srv/docker/jellyfin-config-backup.tar.gz" \\',
+    '    srv/docker \\',
+    '    etc/samba/smb.conf',
+]
+
+p.write_text("\n".join(lines[:start] + replacement + lines[end + 1:]) + "\n")
+PY
+
+bash -n "$BACKUP_SCRIPT" || fail "Backup script syntax validation failed after exclusions."
+pass "Regenerable runtime/cache data excluded from config backups."
+
 section "INSTALL VALIDATING BACKUP RUNNER"
 
 cat > "$RUNNER" <<'RUNNER'
@@ -180,10 +217,11 @@ echo "Schedule:"
 echo "  Every day at 03:30 America/Denver"
 echo "  Persistent=true, so a missed run executes after the server returns."
 echo
-echo "Live data note:"
-echo "  The current legacy backup script still archives live application data."
-echo "  This runner accepts only the known tar warnings after validating the archive."
-echo "  Database-consistent backups remain a separate hardening task."
+echo "Backup content note:"
+echo "  Regenerable runtime/cache data is excluded (Jellyfin cache, Prometheus TSDB,"
+echo "  AdGuard query history, runtime sockets, and the legacy Jellyfin tarball)."
+echo "  The runner still validates every archive and accepts only known live-file warnings."
+echo "  Database-consistent application dumps remain a separate hardening task."
 echo
 echo "Retention:"
 echo "  No automatic deletion is enabled yet."
