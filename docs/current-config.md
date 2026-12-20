@@ -1,6 +1,6 @@
 # Current Configuration
 
-Last refreshed October 30, 2026 after the Docker01 root-disk expansion, storage cleanup, monitoring hardening work, and Proxmox thin-pool protection changes.
+Last refreshed December 20, 2026 after the Docker01 root-disk remediation, backup/logging hardening, Jellyfin cache relocation, and Caddy public-certificate renewal repair.
 
 ## Physical host
 
@@ -116,18 +116,28 @@ Private rewrites:
 r515.allenfamhouse.com   -> 192.168.10.135
 ```
 
-Byparr is an intentional exception for container-level public DNS. It uses:
+Byparr and Caddy are intentional exceptions for container-level public DNS. They use:
 
 ```text
 1.1.1.1
 8.8.8.8
 ```
 
-This prevents Byparr's browser/scraping functionality from depending on the local AdGuard instance being ready after a reboot or outage.
+This prevents browser/ACME functionality from depending on Docker01's own AdGuard instance. On December 20, 2026, Caddy certificate renewal had failed because Docker's embedded resolver had no usable external upstream while the host resolver pointed back to `192.168.10.135`. Adding explicit DNS to Caddy restored ACME resolution and renewal immediately.
 
 ## Caddy
 
-Caddy runs from Compose in `/srv/docker/docker-compose.yml` with:
+Caddy runs from Compose in `/srv/docker/docker-compose.yml` with a local Compose override in `/srv/docker/docker-compose.override.yml` for explicit DNS:
+
+```yaml
+services:
+  caddy:
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+```
+
+Base service:
 
 ```text
 container: caddy
@@ -143,6 +153,23 @@ sudo docker kill --signal=USR1 caddy
 ```
 
 Do not use `caddy reload` unless the admin endpoint is intentionally re-enabled.
+
+### Public certificate renewal checkpoint
+
+On December 20, 2026, `mediahubdaniel.duckdns.org` was serving an expired Let's Encrypt certificate that had expired December 8, 2026. Jellyfin itself remained healthy and both local HTTP and public HTTPS with certificate verification disabled returned HTTP 302.
+
+Root cause: Caddy could not resolve Let's Encrypt ACME hosts through Docker's embedded DNS. After adding explicit public DNS only to the Caddy service and recreating Caddy, the production Let's Encrypt TLS-ALPN-01 challenge succeeded and the certificate renewed successfully.
+
+Verified replacement certificate:
+
+```text
+subject: CN=mediahubdaniel.duckdns.org
+issuer:  Let's Encrypt YE2
+notBefore: Dec 20 07:48:30 2026 GMT
+notAfter:  Mar 20 07:48:29 2027 GMT
+```
+
+Public Jellyfin then returned HTTP 302 with normal certificate validation.
 
 ### Private gate
 
@@ -197,27 +224,23 @@ https://mediahubdaniel.duckdns.org
 
 ## Verification checkpoint
 
-September 2026 domain and outage-recovery results:
+December 2026 current health:
 
 ```text
-Quick Links       working
-Seerr             working
-Radarr            working
-Sonarr            working
-qBittorrent       working; real storage bind verified after reboot
-Uptime Kuma       working
-Prowlarr          working; indexer Test All green after Byparr v5 fix
-Byparr            /health HTTP 200 after direct public DNS fix
-Portainer         working
-AdGuard           working
-Proxmox           working
-Home Assistant    working after trusted-proxy configuration
-Homarr            working
-Jellyfin internal working
-Jellyfin public   working
+Jellyfin          healthy; public HTTPS restored after Caddy DNS/ACME repair
+Caddy             running; explicit public DNS for certificate renewal
+Gluetun           healthy
+qBittorrent       running behind Gluetun
+Byparr            functional /health; metrics report healthy
+Scrutiny web      healthy
+Scrutiny InfluxDB healthy
+Grafana           running
+Homarr            running
+Seerr             running
+R515 metrics      collector_success=1
+Storage metric    mounted=1
+systemd failures  none at final root-disk checkpoint
 ```
-
-Caddy was also confirmed able to resolve and reach the Let's Encrypt ACME endpoint after the final reload.
 
 ## Docker VM
 
@@ -236,7 +259,7 @@ Current `docker01` VM configuration:
 - autostart enabled
 - guest root filesystem: `/dev/sda1`, ext4, expanded online to ~99 GiB usable
 - permanent guest swap: 4 GiB `/swapfile` (replaced the former swap partition)
-- October 30 post-cleanup root usage: ~51 GiB used / ~44 GiB available (~54%)
+- December 1 post-remediation root usage: about 48 GiB used / 46 GiB available (~51–52%)
 
 The bulk-data path is:
 
@@ -250,12 +273,6 @@ The bulk-data path is:
 ```
 
 This distinction matters for recovery and migration: the bulk filesystem is a large virtual disk image stored on the host-side ext4 filesystem, not a direct physical-disk passthrough.
-
-At the September 24 checkpoint, host-side `/mnt/pve/bulk` contents were approximately:
-
-- `images`: 1.1 TiB
-- `recovery`: 274 GiB
-- total bulk filesystem use: 1.4 TiB
 
 ## Docker services
 
@@ -278,6 +295,31 @@ Known active services include:
 - `quicklinks`
 
 Quick Links is currently a standalone `nginx:alpine` container rather than a Compose-managed service.
+
+### Docker log hardening
+
+Docker daemon configuration now defines the future default:
+
+```json
+"log-driver": "local",
+"log-opts": {
+  "max-size": "20m",
+  "max-file": "5",
+  "compress": "true"
+}
+```
+
+The daemon itself has not been restarted solely to apply this default globally. Existing containers retain their creation-time logging driver until recreated.
+
+Persistent Compose overrides already place the highest-volume containers on the `local` driver with the same limits:
+
+- `scrutiny-influxdb`
+- `scrutiny-web`
+- `homarr`
+- `seerr`
+- `grafana`
+
+Those containers were recreated successfully and their old multi-hundred-megabyte / gigabyte JSON logs were removed.
 
 ## Power-outage / reboot recovery
 
@@ -328,8 +370,6 @@ Downloads are bind-mounted from:
 /mnt/storage/downloads -> /downloads
 ```
 
-After the September outage, qBittorrent torrents entered `Errored` state because Docker had started before the storage mount was ready. The post-boot recovery now recreates storage-dependent containers after `/mnt/storage` is confirmed mounted and writable.
-
 Keep qBittorrent bound to the VPN interface and treat it as offline if Gluetun becomes unhealthy.
 
 Do not commit Mullvad keys or `/srv/docker/.env` secret values.
@@ -356,9 +396,7 @@ Functional health check:
 curl -i --max-time 15 http://127.0.0.1:8191/health
 ```
 
-Do not use `/docs` alone as proof that Byparr is healthy. During the outage recovery, `/docs` returned `200` while `/health` returned `502` with `NS_ERROR_UNKNOWN_HOST` because the browser layer could not resolve public sites.
-
-See [`byparr.md`](byparr.md) for full recovery details.
+Do not use `/docs` alone as proof that Byparr is healthy.
 
 ## Quick Links
 
@@ -378,10 +416,6 @@ container port: 80
 mount: /srv/docker/quicklinks -> /usr/share/nginx/html:ro
 ```
 
-The live page is a polished responsive 12-card launcher and all cards now point to the clean private HTTPS hostnames.
-
-The preferred clean URL has also been added to the iPhone Home Screen.
-
 ## Home Assistant
 
 HAOS VM:
@@ -392,11 +426,7 @@ name: haos
 IP:   192.168.10.127
 ```
 
-Fresh VM setup includes HACS, Matter Server, Terminal & SSH, Studio Code Server, Google Drive Backup, and UniFi integration/add-on work.
-
-The Raspberry Pi at `192.168.10.190` remains as fallback.
-
-Caddy route is active and working:
+Caddy route:
 
 ```text
 https://ha.r515.allenfamhouse.com
@@ -410,8 +440,6 @@ http:
   trusted_proxies:
     - 192.168.10.135
 ```
-
-The setting was added through Studio Code Server, then Home Assistant configuration was validated and Home Assistant restarted successfully.
 
 ## Storage
 
@@ -440,9 +468,28 @@ Known folders include:
 /mnt/storage/backups
 /mnt/storage/downloads
 /mnt/storage/shared
+/mnt/storage/jellyfin-cache
 ```
 
-On October 30, 2026, an ~8 GiB `Baby Driver` MKV that had been stored under the Docker01 root filesystem at `/mnt/media-systemdrive/movies` was copied to `/mnt/storage/media/movies`, verified, and the root-filesystem duplicate was removed. This reduced Docker01 root usage from about 63% to about 54%.
+On October 30, 2026, an ~8 GiB `Baby Driver` MKV that had been stored under the Docker01 root filesystem at `/mnt/media-systemdrive/movies` was copied to `/mnt/storage/media/movies`, verified, and the root-filesystem duplicate was removed.
+
+### Jellyfin cache relocation
+
+In December 2026, Jellyfin's root-backed cache grew to ~22 GiB due to stale transcode segments, contributing to a >90% root filesystem alert.
+
+The Jellyfin cache mount was changed from:
+
+```text
+/srv/docker/jellyfin/cache -> /cache
+```
+
+to:
+
+```text
+/mnt/storage/jellyfin-cache -> /cache
+```
+
+Jellyfin was recreated and verified healthy before stale root-disk transcodes were removed. Root usage fell from roughly 78% to roughly 54%, and later to ~51–52% after Docker log cleanup.
 
 ## Samba
 
@@ -469,39 +516,36 @@ Backups are stored under:
 /mnt/storage/backups
 ```
 
-A Windows pull workflow also copies server backups off the R515.
+The nightly R515 config backup runs at 03:30 America/Denver and is validated by `/usr/local/sbin/r515-config-backup-runner.sh`.
 
-A fresh backup checkpoint was completed after the private-domain and Home Assistant reverse-proxy work.
+The backup script now excludes regenerable/live runtime data including:
+
+- Jellyfin cache/transcodes;
+- Prometheus TSDB data;
+- AdGuard query-history files;
+- Uptime Kuma runtime socket directory;
+- qBittorrent IPC sockets;
+- the old Jellyfin backup tarball.
+
+December 1 validation checkpoint:
+
+- previous failed archive: ~33.4 GB and ~51 minutes;
+- hardened test archive: ~201 MB and ~5 minutes;
+- gzip and tar integrity checks passed;
+- service exited `0/SUCCESS`;
+- a Grafana live-file change warning was accepted by the validating runner after archive integrity checks.
+
+A Windows pull workflow also copies server backups off the R515.
 
 ## Media notifications
 
 Status: **installed and tested**.
 
-A separate hosted ntfy topic named **R515 Media** is used so routine media events do not bury infrastructure alerts. The underlying random topic string is treated as a secret and is stored locally at:
+A separate hosted ntfy topic named **R515 Media** is used so routine media events do not bury infrastructure alerts. The underlying random topic string is treated as a secret and is stored locally.
 
-```text
-/srv/docker/monitoring/media-notifications/ntfy-topic.txt
-```
+Infrastructure Alertmanager notifications pass through the local `notification-bridge` formatter on Docker01 before publishing to the existing R515 Alerts ntfy topic.
 
-Configured and tested sources:
-
-- Seerr;
-- Radarr;
-- Sonarr.
-
-All three built-in notification tests reached the phone successfully. qBittorrent notifications are intentionally left off for now because Radarr/Sonarr already cover the more useful grab and import lifecycle.
-
-Infrastructure Alertmanager notifications now pass through the local `notification-bridge` formatter on Docker01 before publishing to the existing R515 Alerts ntfy topic, producing shorter phone-friendly titles and descriptions. The bridge health endpoint is:
-
-```text
-http://192.168.10.135:8787/health
-```
-
-Healthchecks.io remains external and independent of Docker01. Its DOWN/UP notifications now use a custom webhook with clean JSON formatting into the current R515 Alerts ntfy topic.
-
-Scrutiny SMART notifications are also enabled on the same R515 Alerts topic and its built-in notification test reached the phone successfully.
-
-The infrastructure alert topic was rotated after exposure; Alertmanager, the notification bridge, Scrutiny, and the Healthchecks webhook now use the replacement topic. The separate R515 Media topic was not changed.
+Healthchecks.io remains external and independent of Docker01. Scrutiny SMART notifications are also enabled on the R515 Alerts topic.
 
 ## Safety
 
@@ -510,4 +554,5 @@ The infrastructure alert topic was rotated after exposure; Alertmanager, the not
 - Keep the Caddy `private_only` gate on all private `r515` sites.
 - Keep qBittorrent behind Gluetun/Mullvad.
 - Keep Byparr port `8191` private/LAN-only.
+- Keep explicit public DNS on Caddy and Byparr so they do not depend on Docker01's local AdGuard resolver for ACME/browser access.
 - Keep a DNS rollback plan for AdGuard.
