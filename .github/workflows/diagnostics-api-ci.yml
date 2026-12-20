@@ -1,0 +1,44 @@
+name: Diagnostics API CI
+
+on:
+  push:
+    branches:
+      - feature/read-only-diagnostics-api
+  pull_request:
+    paths:
+      - "diagnostics/**"
+      - "scripts/install-r515-diagnostics-api.sh"
+      - ".github/workflows/diagnostics-api-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-and-readonly-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python syntax
+        run: python3 -m py_compile diagnostics/collector.py diagnostics/api.py
+
+      - name: Installer shell syntax
+        run: bash -n scripts/install-r515-diagnostics-api.sh
+
+      - name: Read-only API contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -q 'do_POST = read_only' diagnostics/api.py
+          grep -q 'do_PUT = read_only' diagnostics/api.py
+          grep -q 'do_PATCH = read_only' diagnostics/api.py
+          grep -q 'do_DELETE = read_only' diagnostics/api.py
+          ! grep -Eq '/actions|subprocess|docker.sock|os\.system|Popen' diagnostics/api.py
+          ! grep -Eq 'R515_DIAG_TOKEN=.*[^$]' scripts/install-r515-diagnostics-api.sh
+
+      - name: Collector secret-surface guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          ! grep -Eq 'docker inspect .*\.Config\.Env|docker inspect .*Env' diagnostics/collector.py
+          ! grep -Eq '/srv/docker/\.env|ntfy-topic|HC_URL|MULLVAD|TWILIO_AUTH_TOKEN' diagnostics/collector.py
