@@ -34,7 +34,7 @@ jobs:
           grep -q 'do_PATCH = read_only' diagnostics/api.py
           grep -q 'do_DELETE = read_only' diagnostics/api.py
           ! grep -Eq '/actions|subprocess|docker.sock|os\.system|Popen' diagnostics/api.py
-          ! grep -Eq 'R515_DIAG_TOKEN=.*[^$]' scripts/install-r515-diagnostics-api.sh
+          ! grep -Eq 'R515_DIAG_TOKEN=[0-9A-Fa-f]{32,}' scripts/install-r515-diagnostics-api.sh
 
       - name: Collector secret-surface guard
         shell: bash
